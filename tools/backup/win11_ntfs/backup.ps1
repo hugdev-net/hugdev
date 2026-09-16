@@ -1,14 +1,69 @@
+﻿<#
+Windows 11 NTFS 安全增量备份脚本
+
+设计原则：
+1. 源目录只读，脚本永远不修改或删除源文件。
+2. 正式备份区只新增或覆盖，源文件删除后保留目标端旧副本。
+3. 新内容先写入 .staging，验证后再通过 NTFS 同卷移动/替换提交。
+4. 日常一致性判断只比较文件大小和 UTC 最后修改时间，不计算哈希。
+5. 不跟随重解析点，避免目录联接或符号链接造成循环及越界访问。
+#>
 [CmdletBinding()]
 param(
+    # backup 会复制并在结束后验证；verify 只检查备份数据，但仍会写运行日志。
     [ValidateSet('backup', 'verify')]
     [string]$Operation = 'backup',
 
+    # 默认读取脚本同目录下的正式配置；示例文件不会被自动采用。
     [string]$ConfigPath = (Join-Path $PSScriptRoot 'backup.config.json')
 )
 
+# 严格模式可以尽早暴露拼写错误或不存在的配置字段。
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$script:LogPath = $null
 
+<#
+统一输出并记录日志。
+
+日志在识别出正确 U 盘后才启用，因此“找不到目标盘”等早期错误只能显示在终端。
+日志故障不能阻断备份：U 盘上的数据复制仍是主任务，日志写入失败只显示警告。
+#>
+function Write-Log {
+    param(
+        [Parameter(Mandatory)][ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level,
+        [Parameter(Mandatory)][string]$Message
+    )
+
+    $line = '{0} [{1}] [{2}] {3}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'), $Level, $Operation.ToUpperInvariant(), $Message
+    switch ($Level) {
+        'WARN'  { Write-Warning $Message }
+        'ERROR' { Write-Host $Message -ForegroundColor Red }
+        default { Write-Host $Message }
+    }
+
+    if ($script:LogPath) {
+        try {
+            [System.IO.File]::AppendAllText($script:LogPath, $line + [Environment]::NewLine, [System.Text.UTF8Encoding]::new($false))
+        } catch {
+            Write-Warning "Cannot write log file $($script:LogPath): $($_.Exception.Message)"
+        }
+    }
+}
+
+<#
+日志固定放在目标盘的 <backupRoot>\logs 中，按本机日期每天一个文件。
+该目录与 data 正式备份区分离，也不属于任何源目录，因此不会形成自我备份循环。
+#>
+function Initialize-Log {
+    param([Parameter(Mandatory)][string]$BackupRoot)
+
+    $logDirectory = Join-Path $BackupRoot 'logs'
+    [System.IO.Directory]::CreateDirectory($logDirectory) | Out-Null
+    $script:LogPath = Join-Path $logDirectory ('backup-{0}.log' -f (Get-Date -Format 'yyyyMMdd'))
+}
+
+# 用一个很小的 C# 辅助类型捕获 Ctrl+C；复制循环会定期读取 Requested 标志。
 if (-not ('BackupCancellation' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -31,12 +86,14 @@ public static class BackupCancellation
 [BackupCancellation]::Requested = $false
 [BackupCancellation]::Install()
 
+# 在目录遍历和分块复制之间调用；抛出专用异常后由主流程返回退出码 2。
 function Test-Cancelled {
     if ([BackupCancellation]::Requested) {
         throw [System.OperationCanceledException]::new('Operation cancelled by user.')
     }
 }
 
+# 统一路径尾部的反斜杠，便于后面做不区分大小写的“是否位于目录内”判断。
 function Get-FullPathWithSeparator {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -47,6 +104,7 @@ function Get-FullPathWithSeparator {
     return $full
 }
 
+# 备份根目录和映射目标只能是相对路径，禁止通过绝对路径或 .. 逃逸目标盘。
 function Assert-RelativePath {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -60,6 +118,10 @@ function Assert-RelativePath {
     }
 }
 
+<#
+读取并验证 JSON 配置。
+这里仅验证不依赖磁盘状态的结构；源目录是否存在、目标盘是否接入在执行阶段检查。
+#>
 function Get-BackupConfig {
     param([Parameter(Mandatory)][string]$Path)
 
@@ -92,6 +154,10 @@ function Get-BackupConfig {
     return $config
 }
 
+<#
+遍历当前可用盘符并执行三重身份校验：NTFS、卷标、根目录标识文件。
+盘符本身不作为身份依据，所以 U 盘从 E: 变为 F: 不影响使用。
+#>
 function Find-TargetDrive {
     param([Parameter(Mandatory)]$Target)
 
@@ -118,6 +184,11 @@ function Find-TargetDrive {
     return $matches[0]
 }
 
+<#
+使用显式栈递归枚举源目录。
+与 Get-ChildItem -Recurse 相比，这种写法可以单独记录某个无权限目录并继续处理其他目录。
+隐藏项目会被正常返回；重解析点会跳过，防止联接点循环或超出用户配置的范围。
+#>
 function Get-SourceItems {
     param(
         [Parameter(Mandatory)][System.IO.DirectoryInfo]$Root,
@@ -138,13 +209,13 @@ function Get-SourceItems {
                 Test-Cancelled
                 if ($item -is [System.IO.DirectoryInfo]) {
                     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        Write-Warning "Skipped reparse-point directory: $($item.FullName)"
+                        Write-Log -Level WARN -Message "Skipped reparse-point directory: $($item.FullName)"
                     } else {
                         $pending.Push($item)
                     }
                 } elseif ($item -is [System.IO.FileInfo]) {
                     if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-                        Write-Warning "Skipped reparse-point file: $($item.FullName)"
+                        Write-Log -Level WARN -Message "Skipped reparse-point file: $($item.FullName)"
                     } else {
                         $files.Add($item)
                     }
@@ -158,6 +229,7 @@ function Get-SourceItems {
     return [pscustomobject]@{ Directories = $directories; Files = $files }
 }
 
+# 从完整路径去掉源根目录前缀，得到目标端需要保持的相对目录结构。
 function Get-RelativePath {
     param(
         [Parameter(Mandatory)][string]$RootWithSeparator,
@@ -170,6 +242,10 @@ function Get-RelativePath {
     return $FullPath.Substring($RootWithSeparator.Length)
 }
 
+<#
+快速一致性判断：目标必须存在，并且大小与 UTC 最后修改时间完全相同。
+源盘和目标盘均要求 NTFS，因此无需像 FAT 文件系统那样放宽时间精度。
+#>
 function Test-FileMatches {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
@@ -184,6 +260,11 @@ function Test-FileMatches {
         $Source.LastWriteTimeUtc.Ticks -eq $target.LastWriteTimeUtc.Ticks
 }
 
+<#
+把一个源文件分块写入本次会话的临时区。
+1 MB 分块让脚本能在大文件复制期间响应 Ctrl+C；Flush(true) 要求系统把缓冲写到底层设备。
+复制前后再次读取源文件元数据，避免把复制过程中发生变化的内容当成成功结果。
+#>
 function Copy-ToTemporaryFile {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
@@ -223,6 +304,11 @@ function Copy-ToTemporaryFile {
     }
 }
 
+<#
+把已经验证的临时文件提交到正式备份区。
+新文件使用同卷 Move；已有文件使用 NTFS Replace，避免先删除旧文件形成空窗期。
+旧版本只短暂进入当前 .staging 会话，替换成功后立即删除，不形成历史版本。
+#>
 function Commit-TemporaryFile {
     param(
         [Parameter(Mandatory)][string]$TemporaryPath,
@@ -254,6 +340,10 @@ function Commit-TemporaryFile {
     [System.IO.File]::SetAttributes($Destination, $Attributes)
 }
 
+<#
+清理异常退出遗留的会话目录。
+只处理超过 24 小时且包含本工具所有权标识的目录；未知目录一律保留并报警。
+#>
 function Clear-StaleStagingSessions {
     param([Parameter(Mandatory)][string]$StagingRoot)
 
@@ -266,13 +356,17 @@ function Clear-StaleStagingSessions {
         if ([System.IO.File]::Exists($owner) -and
             [System.IO.File]::ReadAllText($owner).Trim() -eq 'win11-ntfs-backup') {
             Remove-StagingSession -SessionPath $directory.FullName -StagingRoot $StagingRoot
-            Write-Host "Removed stale staging session: $($directory.Name)"
+            Write-Log -Level INFO -Message "Removed stale staging session: $($directory.Name)"
         } else {
-            Write-Warning "Ignored unknown directory in staging area: $($directory.FullName)"
+            Write-Log -Level WARN -Message "Ignored unknown directory in staging area: $($directory.FullName)"
         }
     }
 }
 
+<#
+删除本次会话临时目录前再次验证路径边界和所有权文件。
+这是脚本唯一会递归删除内容的位置，正式 data 和 logs 目录不会传入此函数。
+#>
 function Remove-StagingSession {
     param(
         [Parameter(Mandatory)][string]$SessionPath,
@@ -286,12 +380,17 @@ function Remove-StagingSession {
     if (-not $sessionFull.StartsWith($stagingFull, [System.StringComparison]::OrdinalIgnoreCase) -or
         -not [System.IO.File]::Exists($owner) -or
         ([System.IO.File]::ReadAllText($owner).Trim() -ne 'win11-ntfs-backup')) {
-        Write-Warning "Staging directory failed the safety check and was not removed: $SessionPath"
+        Write-Log -Level WARN -Message "Staging directory failed the safety check and was not removed: $SessionPath"
         return
     }
     Remove-Item -LiteralPath $SessionPath -Recurse -Force
 }
 
+<#
+只读验证 data 正式备份区。
+验证方向是“每个当前源文件在目标中都有一致副本”；目标端额外的旧文件符合安全增量策略，
+因此既不删除，也不计为错误。函数本身不改 data，但调用期间会追加运行日志。
+#>
 function Invoke-Verify {
     param(
         [Parameter(Mandatory)]$Config,
@@ -321,11 +420,15 @@ function Invoke-Verify {
         }
     }
 
-    Write-Host "Verification complete: checked $checked file(s), found $($errors.Count) issue(s)."
-    foreach ($message in $errors) { Write-Warning $message }
+    Write-Log -Level INFO -Message "Verification complete: checked $checked file(s), found $($errors.Count) issue(s)."
+    foreach ($message in $errors) { Write-Log -Level WARN -Message $message }
     return $errors.Count -eq 0
 }
 
+<#
+执行安全增量备份：枚举目录、创建空目录、跳过一致文件、分阶段提交变化文件。
+单个文件失败不会阻断其余文件，但最终结果会是 INCOMPLETE（退出码 3）。
+#>
 function Invoke-Backup {
     param(
         [Parameter(Mandatory)]$Config,
@@ -376,7 +479,7 @@ function Invoke-Backup {
                     Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary
                     Commit-TemporaryFile -TemporaryPath $temporary -Destination $destination -Attributes $file.Attributes
                     $copied++
-                    Write-Host "Backed up: $($file.FullName)"
+                    Write-Log -Level INFO -Message "Backed up: $($file.FullName) -> $destination"
                 } catch [System.OperationCanceledException] {
                     throw
                 } catch {
@@ -388,8 +491,8 @@ function Invoke-Backup {
         Remove-StagingSession -SessionPath $sessionPath -StagingRoot $StagingRoot
     }
 
-    Write-Host "Copy phase complete: copied $copied, skipped $skipped, failed $($errors.Count)."
-    foreach ($message in $errors) { Write-Warning $message }
+    Write-Log -Level INFO -Message "Copy phase complete: copied $copied, skipped $skipped, failed $($errors.Count)."
+    foreach ($message in $errors) { Write-Log -Level WARN -Message $message }
     if ($errors.Count -gt 0) { return $false }
 
     if ($null -eq $Config.verifyAfterBackup -or [bool]$Config.verifyAfterBackup) {
@@ -398,6 +501,7 @@ function Invoke-Backup {
     return $true
 }
 
+# 主流程只负责装配路径、执行最后一道边界检查，并把结果映射为稳定的退出码。
 $exitCode = 1
 try {
     $config = Get-BackupConfig -Path $ConfigPath
@@ -406,6 +510,7 @@ try {
     $dataRoot = Join-Path $backupRoot 'data'
     $stagingRoot = Join-Path $backupRoot '.staging'
 
+    # 即使配置写错，也不能让脚本把目标目录当成源递归备份，或把目标建在源目录内部。
     foreach ($mapping in $config.sources) {
         $sourceFull = Get-FullPathWithSeparator ([string]$mapping.path)
         $targetFull = Get-FullPathWithSeparator $backupRoot
@@ -415,21 +520,25 @@ try {
         }
     }
 
-    Write-Host "Target drive: $driveRoot (label: $($config.target.volumeLabel))"
+    Initialize-Log -BackupRoot $backupRoot
+    Write-Log -Level INFO -Message "START config=$([System.IO.Path]::GetFullPath($ConfigPath))"
+    Write-Log -Level INFO -Message "Target drive: $driveRoot (label: $($config.target.volumeLabel))"
     if ($Operation -eq 'verify') {
         $success = Invoke-Verify -Config $config -DataRoot $dataRoot
     } else {
+        # backup 才需要创建正式数据区和临时区；verify 不会修改这两个目录。
         [System.IO.Directory]::CreateDirectory($dataRoot) | Out-Null
         [System.IO.Directory]::CreateDirectory($stagingRoot) | Out-Null
         $success = Invoke-Backup -Config $config -DataRoot $dataRoot -StagingRoot $stagingRoot
     }
     $exitCode = if ($success) { 0 } else { 3 }
 } catch [System.OperationCanceledException] {
-    Write-Warning 'Operation cancelled. Committed files remain valid; unfinished staging files were removed.'
+    Write-Log -Level WARN -Message 'Operation cancelled. Committed files remain valid; unfinished staging files were removed.'
     $exitCode = 2
 } catch {
-    Write-Error $_.Exception.Message
+    Write-Log -Level ERROR -Message $_.Exception.Message
     $exitCode = 1
 }
 
+Write-Log -Level INFO -Message "END exitCode=$exitCode"
 exit $exitCode
