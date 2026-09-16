@@ -31,6 +31,12 @@
 ## 使用
 
 ```powershell
+# 双击运行，默认执行 backup；窗口结束前会暂停以便查看结果
+run-backup.cmd
+
+# 在命令行通过启动器执行 verify
+.\run-backup.cmd verify
+
 # 日常备份（以下两种写法相同）
 .\backup.ps1
 .\backup.ps1 backup
@@ -41,6 +47,8 @@
 # 指定其他配置文件
 .\backup.ps1 backup -ConfigPath .\my-backup.json
 ```
+
+`run-backup.cmd` 会为本次 PowerShell 进程临时绕过脚本执行策略，并把命令行参数原样传给 `backup.ps1`，不会永久修改系统执行策略。
 
 脚本结束码：`0` 表示完整成功，`1` 表示配置或运行错误，`2` 表示用户取消，`3` 表示备份/验证不完整。
 
