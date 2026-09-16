@@ -1,0 +1,18 @@
+{
+  "target": {
+    "volumeLabel": "MY_BACKUP_USB",
+    "driveId": "0b611f89-e48c-47a6-985b-f14555e6c880",
+    "backupRoot": "PC-Backup"
+  },
+  "sources": [
+    {
+      "path": "D:\\Documents",
+      "destination": "D\\Documents"
+    },
+    {
+      "path": "C:\\Users\\your-name\\Desktop",
+      "destination": "C\\Users\\your-name\\Desktop"
+    }
+  ],
+  "verifyAfterBackup": true
+}
