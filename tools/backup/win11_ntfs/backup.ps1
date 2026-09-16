@@ -14,9 +14,15 @@ param(
     [ValidateSet('backup', 'verify')]
     [string]$Operation = 'backup',
 
-    # 默认读取脚本同目录下的正式配置；示例文件不会被自动采用。
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'backup.config.json')
+    # 留空时在参数绑定完成后解析为脚本同目录下的正式配置。
+    # 不能在这里直接使用 $PSScriptRoot：Windows PowerShell 5.1 可能尚未初始化它。
+    [string]$ConfigPath
 )
+
+# param 块结束后 $PSScriptRoot 已可靠可用；显式传入 -ConfigPath 时保持用户值不变。
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $ConfigPath = Join-Path $PSScriptRoot 'backup.config.json'
+}
 
 # 严格模式可以尽早暴露拼写错误或不存在的配置字段。
 Set-StrictMode -Version Latest
@@ -97,11 +103,54 @@ function Test-Cancelled {
 function Get-FullPathWithSeparator {
     param([Parameter(Mandatory)][string]$Path)
 
-    $full = [System.IO.Path]::GetFullPath($Path)
+    $full = if ($Path.StartsWith('\\?\') -or
+        ([System.IO.Path]::IsPathRooted($Path) -and $Path.Length -ge 248)) {
+        $Path
+    } else {
+        [System.IO.Path]::GetFullPath($Path)
+    }
     if (-not $full.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
         $full += [System.IO.Path]::DirectorySeparatorChar
     }
     return $full
+}
+
+<#
+把普通绝对路径转换为 Windows 扩展长度路径。
+旧版 Windows PowerShell 5.1 依赖的 .NET Framework 默认受 MAX_PATH（约 260 字符）限制，
+而 Win32 的 \\?\ 前缀可以让 System.IO 直接处理 NTFS 支持的长路径。
+本地路径 C:\x 转成 \\?\C:\x；UNC 路径 \\server\share 转成 \\?\UNC\server\share。
+#>
+function ConvertTo-ExtendedPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ($Path.StartsWith('\\?\')) { return $Path }
+    # 已经是绝对路径时直接加前缀，避免 GetFullPath 自身先被 MAX_PATH 拦截。
+    $full = if ([System.IO.Path]::IsPathRooted($Path)) { $Path } else { [System.IO.Path]::GetFullPath($Path) }
+    if ($full.StartsWith('\\')) {
+        return '\\?\UNC\' + $full.Substring(2)
+    }
+    return '\\?\' + $full
+}
+
+# 日志和错误信息使用普通路径，避免扩展路径前缀影响可读性。
+function ConvertTo-DisplayPath {
+    param([Parameter(Mandatory)][string]$Path)
+
+    if ($Path.StartsWith('\\?\UNC\')) { return '\\' + $Path.Substring(8) }
+    if ($Path.StartsWith('\\?\')) { return $Path.Substring(4) }
+    return $Path
+}
+
+# Path.Combine 只拼接字符串，不经过 PowerShell 文件系统提供程序，适合尚不存在的长路径。
+function Join-FileSystemPath {
+    param(
+        [Parameter(Mandatory)][string]$BasePath,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ChildPath
+    )
+
+    if ([string]::IsNullOrEmpty($ChildPath)) { return $BasePath }
+    return [System.IO.Path]::Combine($BasePath, $ChildPath)
 }
 
 # 备份根目录和映射目标只能是相对路径，禁止通过绝对路径或 .. 逃逸目标盘。
@@ -252,10 +301,11 @@ function Test-FileMatches {
         [Parameter(Mandatory)][string]$Destination
     )
 
-    if (-not [System.IO.File]::Exists($Destination)) {
+    $destinationPath = ConvertTo-ExtendedPath $Destination
+    if (-not [System.IO.File]::Exists($destinationPath)) {
         return $false
     }
-    $target = [System.IO.FileInfo]::new($Destination)
+    $target = [System.IO.FileInfo]::new($destinationPath)
     return $Source.Length -eq $target.Length -and
         $Source.LastWriteTimeUtc.Ticks -eq $target.LastWriteTimeUtc.Ticks
 }
@@ -271,15 +321,16 @@ function Copy-ToTemporaryFile {
         [Parameter(Mandatory)][string]$TemporaryPath
     )
 
+    $temporaryFilePath = ConvertTo-ExtendedPath $TemporaryPath
     $beforeLength = $Source.Length
     $beforeTime = $Source.LastWriteTimeUtc
-    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($TemporaryPath)) | Out-Null
+    [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($temporaryFilePath)) | Out-Null
 
     $input = $null
     $output = $null
     try {
         $input = [System.IO.File]::Open($Source.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-        $output = [System.IO.File]::Open($TemporaryPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $output = [System.IO.File]::Open($temporaryFilePath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         $buffer = [byte[]]::new(1MB)
         while (($read = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
             Test-Cancelled
@@ -294,13 +345,13 @@ function Copy-ToTemporaryFile {
     $Source.Refresh()
     if (-not $Source.Exists -or $Source.Length -ne $beforeLength -or
         $Source.LastWriteTimeUtc.Ticks -ne $beforeTime.Ticks) {
-        throw "Source changed while being copied: $($Source.FullName)"
+        throw "Source changed while being copied: $(ConvertTo-DisplayPath $Source.FullName)"
     }
 
-    [System.IO.File]::SetLastWriteTimeUtc($TemporaryPath, $beforeTime)
-    $temporary = [System.IO.FileInfo]::new($TemporaryPath)
+    [System.IO.File]::SetLastWriteTimeUtc($temporaryFilePath, $beforeTime)
+    $temporary = [System.IO.FileInfo]::new($temporaryFilePath)
     if ($temporary.Length -ne $beforeLength -or $temporary.LastWriteTimeUtc.Ticks -ne $beforeTime.Ticks) {
-        throw "Temporary file verification failed: $($Source.FullName)"
+        throw "Temporary file verification failed: $(ConvertTo-DisplayPath $Source.FullName)"
     }
 }
 
@@ -316,28 +367,30 @@ function Commit-TemporaryFile {
         [Parameter(Mandatory)][System.IO.FileAttributes]$Attributes
     )
 
-    $parent = [System.IO.Path]::GetDirectoryName($Destination)
+    $temporaryFilePath = ConvertTo-ExtendedPath $TemporaryPath
+    $destinationPath = ConvertTo-ExtendedPath $Destination
+    $parent = [System.IO.Path]::GetDirectoryName($destinationPath)
     [System.IO.Directory]::CreateDirectory($parent) | Out-Null
-    if ([System.IO.File]::Exists($Destination)) {
-        $oldAttributes = [System.IO.File]::GetAttributes($Destination)
+    if ([System.IO.File]::Exists($destinationPath)) {
+        $oldAttributes = [System.IO.File]::GetAttributes($destinationPath)
         try {
             if (($oldAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                [System.IO.File]::SetAttributes($Destination, $oldAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+                [System.IO.File]::SetAttributes($destinationPath, $oldAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
             }
-            $replacedFile = $TemporaryPath + '.replaced'
-            [System.IO.File]::Replace($TemporaryPath, $Destination, $replacedFile)
+            $replacedFile = $temporaryFilePath + '.replaced'
+            [System.IO.File]::Replace($temporaryFilePath, $destinationPath, $replacedFile)
             [System.IO.File]::SetAttributes($replacedFile, [System.IO.FileAttributes]::Normal)
             [System.IO.File]::Delete($replacedFile)
         } catch {
-            if ([System.IO.File]::Exists($Destination)) {
-                [System.IO.File]::SetAttributes($Destination, $oldAttributes)
+            if ([System.IO.File]::Exists($destinationPath)) {
+                [System.IO.File]::SetAttributes($destinationPath, $oldAttributes)
             }
             throw
         }
     } else {
-        [System.IO.File]::Move($TemporaryPath, $Destination)
+        [System.IO.File]::Move($temporaryFilePath, $destinationPath)
     }
-    [System.IO.File]::SetAttributes($Destination, $Attributes)
+    [System.IO.File]::SetAttributes($destinationPath, $Attributes)
 }
 
 <#
@@ -383,7 +436,8 @@ function Remove-StagingSession {
         Write-Log -Level WARN -Message "Staging directory failed the safety check and was not removed: $SessionPath"
         return
     }
-    Remove-Item -LiteralPath $SessionPath -Recurse -Force
+    # Remove-Item 在 Windows PowerShell 5.1 下仍受 MAX_PATH 限制，改用扩展路径递归删除。
+    [System.IO.Directory]::Delete((ConvertTo-ExtendedPath $SessionPath), $true)
 }
 
 <#
@@ -401,21 +455,21 @@ function Invoke-Verify {
     $checked = 0
     foreach ($mapping in $Config.sources) {
         Test-Cancelled
-        $sourceRoot = [System.IO.DirectoryInfo]::new([System.IO.Path]::GetFullPath([string]$mapping.path))
+        $sourceRoot = [System.IO.DirectoryInfo]::new((ConvertTo-ExtendedPath ([string]$mapping.path)))
         if (-not $sourceRoot.Exists) {
-            $errors.Add("Source directory does not exist: $($sourceRoot.FullName)")
+            $errors.Add("Source directory does not exist: $(ConvertTo-DisplayPath $sourceRoot.FullName)")
             continue
         }
         $sourcePrefix = Get-FullPathWithSeparator $sourceRoot.FullName
-        $destinationRoot = Join-Path $DataRoot ([string]$mapping.destination)
+        $destinationRoot = Join-FileSystemPath $DataRoot ([string]$mapping.destination)
         $items = Get-SourceItems -Root $sourceRoot -Errors $errors
         foreach ($file in $items.Files) {
             Test-Cancelled
             $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
-            $destination = Join-Path $destinationRoot $relative
+            $destination = Join-FileSystemPath $destinationRoot $relative
             $checked++
             if (-not (Test-FileMatches -Source $file -Destination $destination)) {
-                $errors.Add("Missing or different: $($file.FullName) -> $destination")
+                $errors.Add("Missing or different: $(ConvertTo-DisplayPath $file.FullName) -> $destination")
             }
         }
     }
@@ -448,42 +502,42 @@ function Invoke-Backup {
     try {
         foreach ($mapping in $Config.sources) {
             Test-Cancelled
-            $sourceRoot = [System.IO.DirectoryInfo]::new([System.IO.Path]::GetFullPath([string]$mapping.path))
+            $sourceRoot = [System.IO.DirectoryInfo]::new((ConvertTo-ExtendedPath ([string]$mapping.path)))
             if (-not $sourceRoot.Exists) {
-                $errors.Add("Source directory does not exist: $($sourceRoot.FullName)")
+                $errors.Add("Source directory does not exist: $(ConvertTo-DisplayPath $sourceRoot.FullName)")
                 continue
             }
             $sourcePrefix = Get-FullPathWithSeparator $sourceRoot.FullName
-            $destinationRoot = Join-Path $DataRoot ([string]$mapping.destination)
-            $temporaryRoot = Join-Path $sessionPath ([string]$mapping.destination)
+            $destinationRoot = Join-FileSystemPath $DataRoot ([string]$mapping.destination)
+            $temporaryRoot = Join-FileSystemPath $sessionPath ([string]$mapping.destination)
             $items = Get-SourceItems -Root $sourceRoot -Errors $errors
 
             foreach ($directory in $items.Directories) {
                 $relative = if ($directory.FullName -eq $sourceRoot.FullName) { '' } else {
                     Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $directory.FullName
                 }
-                [System.IO.Directory]::CreateDirectory((Join-Path $destinationRoot $relative)) | Out-Null
+                [System.IO.Directory]::CreateDirectory((ConvertTo-ExtendedPath (Join-FileSystemPath $destinationRoot $relative))) | Out-Null
             }
 
             foreach ($file in $items.Files) {
                 Test-Cancelled
                 $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
-                $destination = Join-Path $destinationRoot $relative
+                $destination = Join-FileSystemPath $destinationRoot $relative
                 if (Test-FileMatches -Source $file -Destination $destination) {
                     $skipped++
                     continue
                 }
 
-                $temporary = (Join-Path $temporaryRoot $relative) + '.partial'
+                $temporary = (Join-FileSystemPath $temporaryRoot $relative) + '.partial'
                 try {
                     Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary
                     Commit-TemporaryFile -TemporaryPath $temporary -Destination $destination -Attributes $file.Attributes
                     $copied++
-                    Write-Log -Level INFO -Message "Backed up: $($file.FullName) -> $destination"
+                    Write-Log -Level INFO -Message "Backed up: $(ConvertTo-DisplayPath $file.FullName) -> $destination"
                 } catch [System.OperationCanceledException] {
                     throw
                 } catch {
-                    $errors.Add("Backup failed $($file.FullName): $($_.Exception.Message)")
+                    $errors.Add("Backup failed $(ConvertTo-DisplayPath $file.FullName): $($_.Exception.Message)")
                 }
             }
         }
