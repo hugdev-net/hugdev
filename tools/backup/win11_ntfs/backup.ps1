@@ -1,11 +1,11 @@
 ﻿<#
-Windows 11 NTFS/exFAT 安全增量备份脚本
+Windows 11 NTFS 安全归档备份脚本
 
 设计原则：
 1. 源目录只读，脚本永远不修改或删除源文件。
 2. 正式备份区只新增或覆盖，源文件删除后保留目标端旧副本。
 3. 新内容先写入 .staging，验证后再通过同卷移动/替换提交。
-4. 日常一致性判断只比较文件大小和 UTC 最后修改时间，不计算哈希。
+4. 一致性检查比较内容长度、三个 UTC 时间戳和文件属性，不计算哈希。
 5. 不跟随重解析点，避免目录联接或符号链接造成循环及越界访问。
 #>
 [CmdletBinding()]
@@ -92,6 +92,60 @@ public static class BackupCancellation
 [BackupCancellation]::Requested = $false
 [BackupCancellation]::Install()
 
+# 用专用 Win32 句柄读取源文件，并禁止该句柄更新源文件的最后访问时间。
+if (-not ('BackupFileAccess' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class BackupFileAccess
+{
+    private const uint GENERIC_READ = 0x80000000;
+    private const uint FILE_WRITE_ATTRIBUTES = 0x00000100;
+    private const uint OPEN_EXISTING = 3;
+    private const uint FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILETIME
+    {
+        public uint Low;
+        public uint High;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string name, uint access, FileShare share, IntPtr security,
+        uint creation, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileTime(
+        SafeFileHandle file, IntPtr creationTime, ref FILETIME lastAccessTime, IntPtr lastWriteTime);
+
+    public static FileStream OpenReadPreservingLastAccessTime(string path)
+    {
+        SafeFileHandle handle = CreateFileW(
+            path, GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+            FileShare.ReadWrite | FileShare.Delete, IntPtr.Zero,
+            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, IntPtr.Zero);
+        if (handle.IsInvalid)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot open source file for archival read");
+
+        FILETIME preserve = new FILETIME { Low = 0xFFFFFFFF, High = 0xFFFFFFFF };
+        if (!SetFileTime(handle, IntPtr.Zero, ref preserve, IntPtr.Zero))
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new Win32Exception(error, "Cannot preserve source last-access time");
+        }
+        return new FileStream(handle, FileAccess.Read, 4096, false);
+    }
+}
+'@
+}
+
 # 在目录遍历和分块复制之间调用；抛出专用异常后由主流程返回退出码 2。
 function Test-Cancelled {
     if ([BackupCancellation]::Requested) {
@@ -118,7 +172,7 @@ function Get-FullPathWithSeparator {
 <#
 把普通绝对路径转换为 Windows 扩展长度路径。
 旧版 Windows PowerShell 5.1 依赖的 .NET Framework 默认受 MAX_PATH（约 260 字符）限制，
-而 Win32 的 \\?\ 前缀可以让 System.IO 直接处理文件系统支持的长路径。
+而 Win32 的 \\?\ 前缀可以让 System.IO 直接处理 NTFS 支持的长路径。
 本地路径 C:\x 转成 \\?\C:\x；UNC 路径 \\server\share 转成 \\?\UNC\server\share。
 #>
 function ConvertTo-ExtendedPath {
@@ -204,7 +258,7 @@ function Get-BackupConfig {
 }
 
 <#
-遍历当前可用盘符并执行三重身份校验：支持的文件系统、卷标、根目录标识文件。
+遍历当前可用盘符并执行三重身份校验：NTFS、卷标、根目录标识文件。
 盘符本身不作为身份依据，所以 U 盘从 E: 变为 F: 不影响使用。
 #>
 function Find-TargetDrive {
@@ -212,7 +266,7 @@ function Find-TargetDrive {
 
     $matches = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-        if (-not $drive.IsReady -or $drive.DriveFormat -notin @('NTFS', 'exFAT') -or
+        if (-not $drive.IsReady -or $drive.DriveFormat -ne 'NTFS' -or
             $drive.VolumeLabel -ne [string]$Target.volumeLabel) {
             continue
         }
@@ -220,15 +274,15 @@ function Find-TargetDrive {
         $marker = Join-Path $drive.RootDirectory.FullName '.backup-drive-id'
         if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
             ((Get-Content -LiteralPath $marker -Raw -Encoding UTF8).Trim() -eq ([string]$Target.driveId).Trim())) {
-            $matches += $drive
+            $matches += $drive.RootDirectory.FullName
         }
     }
 
     if ($matches.Count -eq 0) {
-        throw 'No NTFS or exFAT drive matches both the configured volume label and .backup-drive-id.'
+        throw 'No NTFS drive matches both the configured volume label and .backup-drive-id.'
     }
     if ($matches.Count -gt 1) {
-        throw "Multiple target drives matched; refusing to continue: $(($matches | ForEach-Object { $_.RootDirectory.FullName }) -join ', ')"
+        throw "Multiple target drives matched; refusing to continue: $($matches -join ', ')"
     }
     return $matches[0]
 }
@@ -291,25 +345,69 @@ function Get-RelativePath {
     return $FullPath.Substring($RootWithSeparator.Length)
 }
 
-<#
-快速一致性判断：目标必须存在，并且大小与 UTC 最后修改时间相同。
-NTFS 按 tick 精确比较；exFAT 的最后写入时间只有 10 ms 精度，因此允许 10 ms 误差。
-#>
+function Get-ArchivedMetadata {
+    param([Parameter(Mandatory)][System.IO.FileSystemInfo]$Source)
+
+    return [pscustomobject]@{
+        CreationTimeUtc   = $Source.CreationTimeUtc
+        LastWriteTimeUtc  = $Source.LastWriteTimeUtc
+        LastAccessTimeUtc = $Source.LastAccessTimeUtc
+        Attributes        = $Source.Attributes
+    }
+}
+
+function Set-ArchivedMetadata {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)]$Metadata,
+        [switch]$Directory
+    )
+
+    $extendedPath = ConvertTo-ExtendedPath $Path
+    $currentAttributes = [System.IO.File]::GetAttributes($extendedPath)
+    if (($currentAttributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+        [System.IO.File]::SetAttributes($extendedPath, $currentAttributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+    }
+    if ($Directory) {
+        [System.IO.Directory]::SetCreationTimeUtc($extendedPath, $Metadata.CreationTimeUtc)
+        [System.IO.Directory]::SetLastWriteTimeUtc($extendedPath, $Metadata.LastWriteTimeUtc)
+    } else {
+        [System.IO.File]::SetCreationTimeUtc($extendedPath, $Metadata.CreationTimeUtc)
+        [System.IO.File]::SetLastWriteTimeUtc($extendedPath, $Metadata.LastWriteTimeUtc)
+        [System.IO.File]::SetLastAccessTimeUtc($extendedPath, $Metadata.LastAccessTimeUtc)
+    }
+    [System.IO.File]::SetAttributes($extendedPath, $Metadata.Attributes)
+}
+
+function Test-ArchivedMetadata {
+    param(
+        [Parameter(Mandatory)]$Expected,
+        [Parameter(Mandatory)][System.IO.FileSystemInfo]$Actual,
+        [switch]$Directory
+    )
+
+    $Actual.Refresh()
+    return $Actual.Exists -and
+        $Actual.CreationTimeUtc.Ticks -eq $Expected.CreationTimeUtc.Ticks -and
+        $Actual.LastWriteTimeUtc.Ticks -eq $Expected.LastWriteTimeUtc.Ticks -and
+        ($Directory -or $Actual.LastAccessTimeUtc.Ticks -eq $Expected.LastAccessTimeUtc.Ticks) -and
+        $Actual.Attributes -eq $Expected.Attributes
+}
+
 function Test-FileMatches {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
-        [Parameter(Mandatory)][string]$Destination,
-        [Parameter(Mandatory)][string]$TargetFileSystem
+        [Parameter(Mandatory)][string]$Destination
     )
 
+    $Source.Refresh()
     $destinationPath = ConvertTo-ExtendedPath $Destination
     if (-not [System.IO.File]::Exists($destinationPath)) {
         return $false
     }
     $target = [System.IO.FileInfo]::new($destinationPath)
-    $toleranceTicks = if ($TargetFileSystem -ieq 'exFAT') { [TimeSpan]::TicksPerMillisecond * 10 } else { 0 }
-    $timeDifference = [Math]::Abs($Source.LastWriteTimeUtc.Ticks - $target.LastWriteTimeUtc.Ticks)
-    return $Source.Length -eq $target.Length -and $timeDifference -le $toleranceTicks
+    return $Source.Length -eq $target.Length -and
+        (Test-ArchivedMetadata -Expected (Get-ArchivedMetadata -Source $Source) -Actual $target)
 }
 
 <#
@@ -321,7 +419,7 @@ function Copy-ToTemporaryFile {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
         [Parameter(Mandatory)][string]$TemporaryPath,
-        [Parameter(Mandatory)][string]$TargetFileSystem
+        [Parameter(Mandatory)]$Metadata
     )
 
     $temporaryFilePath = ConvertTo-ExtendedPath $TemporaryPath
@@ -332,7 +430,7 @@ function Copy-ToTemporaryFile {
     $input = $null
     $output = $null
     try {
-        $input = [System.IO.File]::Open($Source.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+        $input = [BackupFileAccess]::OpenReadPreservingLastAccessTime($Source.FullName)
         $output = [System.IO.File]::Open($temporaryFilePath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         $buffer = [byte[]]::new(1MB)
         while (($read = $input.Read($buffer, 0, $buffer.Length)) -gt 0) {
@@ -351,11 +449,10 @@ function Copy-ToTemporaryFile {
         throw "Source changed while being copied: $(ConvertTo-DisplayPath $Source.FullName)"
     }
 
-    [System.IO.File]::SetLastWriteTimeUtc($temporaryFilePath, $beforeTime)
+    Set-ArchivedMetadata -Path $temporaryFilePath -Metadata $Metadata
     $temporary = [System.IO.FileInfo]::new($temporaryFilePath)
-    $toleranceTicks = if ($TargetFileSystem -ieq 'exFAT') { [TimeSpan]::TicksPerMillisecond * 10 } else { 0 }
-    $timeDifference = [Math]::Abs($temporary.LastWriteTimeUtc.Ticks - $beforeTime.Ticks)
-    if ($temporary.Length -ne $beforeLength -or $timeDifference -gt $toleranceTicks) {
+    if ($temporary.Length -ne $beforeLength -or
+        -not (Test-ArchivedMetadata -Expected $Metadata -Actual $temporary)) {
         throw "Temporary file verification failed: $(ConvertTo-DisplayPath $Source.FullName)"
     }
 }
@@ -369,7 +466,7 @@ function Commit-TemporaryFile {
     param(
         [Parameter(Mandatory)][string]$TemporaryPath,
         [Parameter(Mandatory)][string]$Destination,
-        [Parameter(Mandatory)][System.IO.FileAttributes]$Attributes
+        [Parameter(Mandatory)]$Metadata
     )
 
     $temporaryFilePath = ConvertTo-ExtendedPath $TemporaryPath
@@ -395,7 +492,12 @@ function Commit-TemporaryFile {
     } else {
         [System.IO.File]::Move($temporaryFilePath, $destinationPath)
     }
-    [System.IO.File]::SetAttributes($destinationPath, $Attributes)
+    # ReplaceFile 会保留旧目标的创建时间等元数据，因此提交后必须再次显式恢复源元数据。
+    Set-ArchivedMetadata -Path $destinationPath -Metadata $Metadata
+    $committed = [System.IO.FileInfo]::new($destinationPath)
+    if (-not (Test-ArchivedMetadata -Expected $Metadata -Actual $committed)) {
+        throw "Committed file metadata verification failed: $(ConvertTo-DisplayPath $destinationPath)"
+    }
 }
 
 <#
@@ -453,8 +555,7 @@ function Remove-StagingSession {
 function Invoke-Verify {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][string]$DataRoot,
-        [Parameter(Mandatory)][string]$TargetFileSystem
+        [Parameter(Mandatory)][string]$DataRoot
     )
 
     $errors = [System.Collections.Generic.List[string]]::new()
@@ -474,8 +575,20 @@ function Invoke-Verify {
             $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
             $destination = Join-FileSystemPath $destinationRoot $relative
             $checked++
-            if (-not (Test-FileMatches -Source $file -Destination $destination -TargetFileSystem $TargetFileSystem)) {
+            if (-not (Test-FileMatches -Source $file -Destination $destination)) {
                 $errors.Add("Missing or different: $(ConvertTo-DisplayPath $file.FullName) -> $destination")
+            }
+        }
+        foreach ($directory in $items.Directories) {
+            Test-Cancelled
+            $relative = if ($directory.FullName -eq $sourceRoot.FullName) { '' } else {
+                Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $directory.FullName
+            }
+            $destination = Join-FileSystemPath $destinationRoot $relative
+            $checked++
+            $target = [System.IO.DirectoryInfo]::new((ConvertTo-ExtendedPath $destination))
+            if (-not (Test-ArchivedMetadata -Expected (Get-ArchivedMetadata -Source $directory) -Actual $target -Directory)) {
+                $errors.Add("Missing or different directory metadata: $(ConvertTo-DisplayPath $directory.FullName) -> $destination")
             }
         }
     }
@@ -493,8 +606,7 @@ function Invoke-Backup {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$DataRoot,
-        [Parameter(Mandatory)][string]$StagingRoot,
-        [Parameter(Mandatory)][string]$TargetFileSystem
+        [Parameter(Mandatory)][string]$StagingRoot
     )
 
     Clear-StaleStagingSessions -StagingRoot $StagingRoot
@@ -504,6 +616,7 @@ function Invoke-Backup {
     [System.IO.File]::WriteAllText((Join-Path $sessionPath '.staging-owner'), 'win11-ntfs-backup', [System.Text.UTF8Encoding]::new($false))
 
     $errors = [System.Collections.Generic.List[string]]::new()
+    $directoryArchives = [System.Collections.Generic.List[object]]::new()
     $copied = 0
     $skipped = 0
     try {
@@ -523,22 +636,29 @@ function Invoke-Backup {
                 $relative = if ($directory.FullName -eq $sourceRoot.FullName) { '' } else {
                     Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $directory.FullName
                 }
-                [System.IO.Directory]::CreateDirectory((ConvertTo-ExtendedPath (Join-FileSystemPath $destinationRoot $relative))) | Out-Null
+                $destinationDirectory = Join-FileSystemPath $destinationRoot $relative
+                $directoryArchives.Add([pscustomobject]@{
+                    Source      = $directory.FullName
+                    Destination = $destinationDirectory
+                    Metadata    = Get-ArchivedMetadata -Source $directory
+                })
+                [System.IO.Directory]::CreateDirectory((ConvertTo-ExtendedPath $destinationDirectory)) | Out-Null
             }
 
             foreach ($file in $items.Files) {
                 Test-Cancelled
                 $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
                 $destination = Join-FileSystemPath $destinationRoot $relative
-                if (Test-FileMatches -Source $file -Destination $destination -TargetFileSystem $TargetFileSystem) {
+                if (Test-FileMatches -Source $file -Destination $destination) {
                     $skipped++
                     continue
                 }
 
                 $temporary = (Join-FileSystemPath $temporaryRoot $relative) + '.partial'
                 try {
-                    Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary -TargetFileSystem $TargetFileSystem
-                    Commit-TemporaryFile -TemporaryPath $temporary -Destination $destination -Attributes $file.Attributes
+                    $metadata = Get-ArchivedMetadata -Source $file
+                    Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary -Metadata $metadata
+                    Commit-TemporaryFile -TemporaryPath $temporary -Destination $destination -Metadata $metadata
                     $copied++
                     Write-Log -Level INFO -Message "Backed up: $(ConvertTo-DisplayPath $file.FullName) -> $destination"
                 } catch [System.OperationCanceledException] {
@@ -546,6 +666,20 @@ function Invoke-Backup {
                 } catch {
                     $errors.Add("Backup failed $(ConvertTo-DisplayPath $file.FullName): $($_.Exception.Message)")
                 }
+            }
+        }
+
+        # 创建子项会改变父目录时间，所以必须在所有文件提交后从最深层目录向上恢复元数据。
+        foreach ($archive in ($directoryArchives | Sort-Object { $_.Destination.Length } -Descending)) {
+            Test-Cancelled
+            try {
+                Set-ArchivedMetadata -Path $archive.Destination -Metadata $archive.Metadata -Directory
+                $target = [System.IO.DirectoryInfo]::new((ConvertTo-ExtendedPath $archive.Destination))
+                if (-not (Test-ArchivedMetadata -Expected $archive.Metadata -Actual $target -Directory)) {
+                    throw 'Directory metadata verification failed.'
+                }
+            } catch {
+                $errors.Add("Directory metadata backup failed $(ConvertTo-DisplayPath $archive.Source): $($_.Exception.Message)")
             }
         }
     } finally {
@@ -557,7 +691,7 @@ function Invoke-Backup {
     if ($errors.Count -gt 0) { return $false }
 
     if ($null -eq $Config.verifyAfterBackup -or [bool]$Config.verifyAfterBackup) {
-        return Invoke-Verify -Config $Config -DataRoot $DataRoot -TargetFileSystem $TargetFileSystem
+        return Invoke-Verify -Config $Config -DataRoot $DataRoot
     }
     return $true
 }
@@ -566,8 +700,7 @@ function Invoke-Backup {
 $exitCode = 1
 try {
     $config = Get-BackupConfig -Path $ConfigPath
-    $targetDrive = Find-TargetDrive -Target $config.target
-    $driveRoot = $targetDrive.RootDirectory.FullName
+    $driveRoot = Find-TargetDrive -Target $config.target
     $backupRoot = Join-Path $driveRoot ([string]$config.target.backupRoot)
     $dataRoot = Join-Path $backupRoot 'data'
     $stagingRoot = Join-Path $backupRoot '.staging'
@@ -584,14 +717,14 @@ try {
 
     Initialize-Log -BackupRoot $backupRoot
     Write-Log -Level INFO -Message "START config=$([System.IO.Path]::GetFullPath($ConfigPath))"
-    Write-Log -Level INFO -Message "Target drive: $driveRoot (label: $($config.target.volumeLabel), file system: $($targetDrive.DriveFormat))"
+    Write-Log -Level INFO -Message "Target drive: $driveRoot (label: $($config.target.volumeLabel), file system: NTFS)"
     if ($Operation -eq 'verify') {
-        $success = Invoke-Verify -Config $config -DataRoot $dataRoot -TargetFileSystem $targetDrive.DriveFormat
+        $success = Invoke-Verify -Config $config -DataRoot $dataRoot
     } else {
         # backup 才需要创建正式数据区和临时区；verify 不会修改这两个目录。
         [System.IO.Directory]::CreateDirectory($dataRoot) | Out-Null
         [System.IO.Directory]::CreateDirectory($stagingRoot) | Out-Null
-        $success = Invoke-Backup -Config $config -DataRoot $dataRoot -StagingRoot $stagingRoot -TargetFileSystem $targetDrive.DriveFormat
+        $success = Invoke-Backup -Config $config -DataRoot $dataRoot -StagingRoot $stagingRoot
     }
     $exitCode = if ($success) { 0 } else { 3 }
 } catch [System.OperationCanceledException] {
