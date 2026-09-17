@@ -1,10 +1,10 @@
 ﻿<#
-Windows 11 NTFS 安全增量备份脚本
+Windows 11 NTFS/exFAT 安全增量备份脚本
 
 设计原则：
 1. 源目录只读，脚本永远不修改或删除源文件。
 2. 正式备份区只新增或覆盖，源文件删除后保留目标端旧副本。
-3. 新内容先写入 .staging，验证后再通过 NTFS 同卷移动/替换提交。
+3. 新内容先写入 .staging，验证后再通过同卷移动/替换提交。
 4. 日常一致性判断只比较文件大小和 UTC 最后修改时间，不计算哈希。
 5. 不跟随重解析点，避免目录联接或符号链接造成循环及越界访问。
 #>
@@ -118,7 +118,7 @@ function Get-FullPathWithSeparator {
 <#
 把普通绝对路径转换为 Windows 扩展长度路径。
 旧版 Windows PowerShell 5.1 依赖的 .NET Framework 默认受 MAX_PATH（约 260 字符）限制，
-而 Win32 的 \\?\ 前缀可以让 System.IO 直接处理 NTFS 支持的长路径。
+而 Win32 的 \\?\ 前缀可以让 System.IO 直接处理文件系统支持的长路径。
 本地路径 C:\x 转成 \\?\C:\x；UNC 路径 \\server\share 转成 \\?\UNC\server\share。
 #>
 function ConvertTo-ExtendedPath {
@@ -204,7 +204,7 @@ function Get-BackupConfig {
 }
 
 <#
-遍历当前可用盘符并执行三重身份校验：NTFS、卷标、根目录标识文件。
+遍历当前可用盘符并执行三重身份校验：支持的文件系统、卷标、根目录标识文件。
 盘符本身不作为身份依据，所以 U 盘从 E: 变为 F: 不影响使用。
 #>
 function Find-TargetDrive {
@@ -212,7 +212,7 @@ function Find-TargetDrive {
 
     $matches = @()
     foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
-        if (-not $drive.IsReady -or $drive.DriveFormat -ne 'NTFS' -or
+        if (-not $drive.IsReady -or $drive.DriveFormat -notin @('NTFS', 'exFAT') -or
             $drive.VolumeLabel -ne [string]$Target.volumeLabel) {
             continue
         }
@@ -220,15 +220,15 @@ function Find-TargetDrive {
         $marker = Join-Path $drive.RootDirectory.FullName '.backup-drive-id'
         if ((Test-Path -LiteralPath $marker -PathType Leaf) -and
             ((Get-Content -LiteralPath $marker -Raw -Encoding UTF8).Trim() -eq ([string]$Target.driveId).Trim())) {
-            $matches += $drive.RootDirectory.FullName
+            $matches += $drive
         }
     }
 
     if ($matches.Count -eq 0) {
-        throw 'No NTFS drive matches both the configured volume label and .backup-drive-id.'
+        throw 'No NTFS or exFAT drive matches both the configured volume label and .backup-drive-id.'
     }
     if ($matches.Count -gt 1) {
-        throw "Multiple target drives matched; refusing to continue: $($matches -join ', ')"
+        throw "Multiple target drives matched; refusing to continue: $(($matches | ForEach-Object { $_.RootDirectory.FullName }) -join ', ')"
     }
     return $matches[0]
 }
@@ -292,13 +292,14 @@ function Get-RelativePath {
 }
 
 <#
-快速一致性判断：目标必须存在，并且大小与 UTC 最后修改时间完全相同。
-源盘和目标盘均要求 NTFS，因此无需像 FAT 文件系统那样放宽时间精度。
+快速一致性判断：目标必须存在，并且大小与 UTC 最后修改时间相同。
+NTFS 按 tick 精确比较；exFAT 的最后写入时间只有 10 ms 精度，因此允许 10 ms 误差。
 #>
 function Test-FileMatches {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
-        [Parameter(Mandatory)][string]$Destination
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string]$TargetFileSystem
     )
 
     $destinationPath = ConvertTo-ExtendedPath $Destination
@@ -306,8 +307,9 @@ function Test-FileMatches {
         return $false
     }
     $target = [System.IO.FileInfo]::new($destinationPath)
-    return $Source.Length -eq $target.Length -and
-        $Source.LastWriteTimeUtc.Ticks -eq $target.LastWriteTimeUtc.Ticks
+    $toleranceTicks = if ($TargetFileSystem -ieq 'exFAT') { [TimeSpan]::TicksPerMillisecond * 10 } else { 0 }
+    $timeDifference = [Math]::Abs($Source.LastWriteTimeUtc.Ticks - $target.LastWriteTimeUtc.Ticks)
+    return $Source.Length -eq $target.Length -and $timeDifference -le $toleranceTicks
 }
 
 <#
@@ -318,7 +320,8 @@ function Test-FileMatches {
 function Copy-ToTemporaryFile {
     param(
         [Parameter(Mandatory)][System.IO.FileInfo]$Source,
-        [Parameter(Mandatory)][string]$TemporaryPath
+        [Parameter(Mandatory)][string]$TemporaryPath,
+        [Parameter(Mandatory)][string]$TargetFileSystem
     )
 
     $temporaryFilePath = ConvertTo-ExtendedPath $TemporaryPath
@@ -350,14 +353,16 @@ function Copy-ToTemporaryFile {
 
     [System.IO.File]::SetLastWriteTimeUtc($temporaryFilePath, $beforeTime)
     $temporary = [System.IO.FileInfo]::new($temporaryFilePath)
-    if ($temporary.Length -ne $beforeLength -or $temporary.LastWriteTimeUtc.Ticks -ne $beforeTime.Ticks) {
+    $toleranceTicks = if ($TargetFileSystem -ieq 'exFAT') { [TimeSpan]::TicksPerMillisecond * 10 } else { 0 }
+    $timeDifference = [Math]::Abs($temporary.LastWriteTimeUtc.Ticks - $beforeTime.Ticks)
+    if ($temporary.Length -ne $beforeLength -or $timeDifference -gt $toleranceTicks) {
         throw "Temporary file verification failed: $(ConvertTo-DisplayPath $Source.FullName)"
     }
 }
 
 <#
 把已经验证的临时文件提交到正式备份区。
-新文件使用同卷 Move；已有文件使用 NTFS Replace，避免先删除旧文件形成空窗期。
+新文件使用同卷 Move；已有文件使用 Replace，避免先删除旧文件形成空窗期。
 旧版本只短暂进入当前 .staging 会话，替换成功后立即删除，不形成历史版本。
 #>
 function Commit-TemporaryFile {
@@ -448,7 +453,8 @@ function Remove-StagingSession {
 function Invoke-Verify {
     param(
         [Parameter(Mandatory)]$Config,
-        [Parameter(Mandatory)][string]$DataRoot
+        [Parameter(Mandatory)][string]$DataRoot,
+        [Parameter(Mandatory)][string]$TargetFileSystem
     )
 
     $errors = [System.Collections.Generic.List[string]]::new()
@@ -468,7 +474,7 @@ function Invoke-Verify {
             $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
             $destination = Join-FileSystemPath $destinationRoot $relative
             $checked++
-            if (-not (Test-FileMatches -Source $file -Destination $destination)) {
+            if (-not (Test-FileMatches -Source $file -Destination $destination -TargetFileSystem $TargetFileSystem)) {
                 $errors.Add("Missing or different: $(ConvertTo-DisplayPath $file.FullName) -> $destination")
             }
         }
@@ -487,7 +493,8 @@ function Invoke-Backup {
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$DataRoot,
-        [Parameter(Mandatory)][string]$StagingRoot
+        [Parameter(Mandatory)][string]$StagingRoot,
+        [Parameter(Mandatory)][string]$TargetFileSystem
     )
 
     Clear-StaleStagingSessions -StagingRoot $StagingRoot
@@ -523,14 +530,14 @@ function Invoke-Backup {
                 Test-Cancelled
                 $relative = Get-RelativePath -RootWithSeparator $sourcePrefix -FullPath $file.FullName
                 $destination = Join-FileSystemPath $destinationRoot $relative
-                if (Test-FileMatches -Source $file -Destination $destination) {
+                if (Test-FileMatches -Source $file -Destination $destination -TargetFileSystem $TargetFileSystem) {
                     $skipped++
                     continue
                 }
 
                 $temporary = (Join-FileSystemPath $temporaryRoot $relative) + '.partial'
                 try {
-                    Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary
+                    Copy-ToTemporaryFile -Source $file -TemporaryPath $temporary -TargetFileSystem $TargetFileSystem
                     Commit-TemporaryFile -TemporaryPath $temporary -Destination $destination -Attributes $file.Attributes
                     $copied++
                     Write-Log -Level INFO -Message "Backed up: $(ConvertTo-DisplayPath $file.FullName) -> $destination"
@@ -550,7 +557,7 @@ function Invoke-Backup {
     if ($errors.Count -gt 0) { return $false }
 
     if ($null -eq $Config.verifyAfterBackup -or [bool]$Config.verifyAfterBackup) {
-        return Invoke-Verify -Config $Config -DataRoot $DataRoot
+        return Invoke-Verify -Config $Config -DataRoot $DataRoot -TargetFileSystem $TargetFileSystem
     }
     return $true
 }
@@ -559,7 +566,8 @@ function Invoke-Backup {
 $exitCode = 1
 try {
     $config = Get-BackupConfig -Path $ConfigPath
-    $driveRoot = Find-TargetDrive -Target $config.target
+    $targetDrive = Find-TargetDrive -Target $config.target
+    $driveRoot = $targetDrive.RootDirectory.FullName
     $backupRoot = Join-Path $driveRoot ([string]$config.target.backupRoot)
     $dataRoot = Join-Path $backupRoot 'data'
     $stagingRoot = Join-Path $backupRoot '.staging'
@@ -576,14 +584,14 @@ try {
 
     Initialize-Log -BackupRoot $backupRoot
     Write-Log -Level INFO -Message "START config=$([System.IO.Path]::GetFullPath($ConfigPath))"
-    Write-Log -Level INFO -Message "Target drive: $driveRoot (label: $($config.target.volumeLabel))"
+    Write-Log -Level INFO -Message "Target drive: $driveRoot (label: $($config.target.volumeLabel), file system: $($targetDrive.DriveFormat))"
     if ($Operation -eq 'verify') {
-        $success = Invoke-Verify -Config $config -DataRoot $dataRoot
+        $success = Invoke-Verify -Config $config -DataRoot $dataRoot -TargetFileSystem $targetDrive.DriveFormat
     } else {
         # backup 才需要创建正式数据区和临时区；verify 不会修改这两个目录。
         [System.IO.Directory]::CreateDirectory($dataRoot) | Out-Null
         [System.IO.Directory]::CreateDirectory($stagingRoot) | Out-Null
-        $success = Invoke-Backup -Config $config -DataRoot $dataRoot -StagingRoot $stagingRoot
+        $success = Invoke-Backup -Config $config -DataRoot $dataRoot -StagingRoot $stagingRoot -TargetFileSystem $targetDrive.DriveFormat
     }
     $exitCode = if ($success) { 0 } else { 3 }
 } catch [System.OperationCanceledException] {
