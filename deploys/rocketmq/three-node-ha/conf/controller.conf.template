@@ -1,0 +1,10 @@
+# Controller uses DLedger Raft, not the deprecated Broker DLedger store mode.
+bindAddress=@NODE_IP@
+listenPort=9878
+controllerDLegerGroup=PrivateMQController
+controllerDLegerPeers=@CONTROLLER_PEERS@
+controllerDLegerSelfId=@CONTROLLER_ID@
+controllerStorePath=@DATA_DIR@/controller
+configStorePath=@DATA_DIR@/controller/controller.properties
+enableElectUncleanMaster=false
+notifyBrokerRoleChanged=true

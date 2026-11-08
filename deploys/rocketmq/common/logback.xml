@@ -1,0 +1,13 @@
+<configuration>
+  <appender name="ROLLING" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <file>${rocketmq.logs.dir}/${rmq.component}.log</file>
+    <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+      <fileNamePattern>${rocketmq.logs.dir}/${rmq.component}.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+      <maxFileSize>50MB</maxFileSize>
+      <maxHistory>7</maxHistory>
+      <totalSizeCap>1GB</totalSizeCap>
+    </rollingPolicy>
+    <encoder><pattern>%date %-5level [%thread] %logger{60} - %msg%n</pattern></encoder>
+  </appender>
+  <root level="INFO"><appender-ref ref="ROLLING"/></root>
+</configuration>

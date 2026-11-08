@@ -1,0 +1,2 @@
+bindAddress=@NODE_IP@
+listenPort=9876

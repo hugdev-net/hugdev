@@ -1,0 +1,29 @@
+# Network binding and advertised address are different settings.
+brokerClusterName=PrivateMQ
+brokerName=@BROKER_NAME@
+brokerIP1=@NODE_IP@
+brokerIP2=@NODE_IP@
+bindAddress=@NODE_IP@
+listenPort=10911
+namesrvAddr=@NAMESRV_ADDR@
+haListenPort=10912
+# Synchronous LOCAL flush, independent from cross-machine replication.
+flushDiskType=SYNC_FLUSH
+syncFlushTimeout=5000
+storePathRootDir=@DATA_DIR@/store
+storePathCommitLog=@DATA_DIR@/store/commitlog
+fileReservedTime=@RETENTION_HOURS@
+deleteWhen=04
+# Triggers cleanup; this is NOT a promise that unconsumed messages are retained.
+diskMaxUsedSpaceRatio=75
+storeType=default
+transientStorePoolEnable=false
+autoCreateTopicEnable=false
+autoCreateSubscriptionGroup=false
+defaultTopicQueueNums=4
+# Network-isolated baseline; client authentication must be reviewed separately.
+authenticationEnabled=false
+authorizationEnabled=false
+brokerId=0
+brokerRole=ASYNC_MASTER
+enableControllerMode=false
