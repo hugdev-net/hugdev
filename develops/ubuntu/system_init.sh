@@ -17,8 +17,8 @@ chronyc sources
 timedatectl
 
 # 创建开发用户
-groupadd -g 1009 $USERNAME
-useradd -u 1009 -g $USERNAME -m -s /bin/bash $USERNAME
+groupadd -g 1000 $USERNAME
+useradd -u 1000 -g $USERNAME -m -s /bin/bash $USERNAME
 usermod -aG docker $USERNAME
 usermod -aG sudo $USERNAME
 
