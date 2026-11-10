@@ -1,0 +1,53 @@
+# 所有发布到宿主机的端口仅绑定回环地址，数据库不发布端口。
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请通过 install-server.sh 初始化环境文件}
+    volumes:
+      - /data/monitor/zabbix/server/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U zabbix -d zabbix']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    logging: &logging
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
+  server:
+    image: zabbix/zabbix-server-pgsql:alpine-7.0-latest
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: &database
+      DB_SERVER_HOST: postgres
+      POSTGRES_DB: zabbix
+      POSTGRES_USER: zabbix
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?请通过 install-server.sh 初始化环境文件}
+    ports:
+      - 127.0.0.1:10051:10051
+    volumes:
+      - /data/monitor/zabbix/server/data:/var/lib/zabbix
+      # 显式覆盖镜像 VOLUME 声明，避免产生匿名卷。
+      - /data/monitor/zabbix/server/data/export:/var/lib/zabbix/export
+      - /data/monitor/zabbix/server/data/snmptraps:/var/lib/zabbix/snmptraps
+    logging: *logging
+  web:
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-7.0-latest
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      <<: *database
+      ZBX_SERVER_HOST: server
+      PHP_TZ: Asia/Shanghai
+    ports:
+      - 127.0.0.1:8080:8080
+    logging: *logging

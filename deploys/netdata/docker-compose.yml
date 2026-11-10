@@ -1,0 +1,31 @@
+# 在原生 Linux、rootful Docker 上运行，采集宿主机指标。
+services:
+  netdata:
+    image: ${NETDATA_IMAGE:-netdata/netdata:stable}
+    container_name: netdata
+    hostname: ${NETDATA_HOSTNAME:-netdata-host}
+    pid: host
+    network_mode: host
+    restart: unless-stopped
+    # 官方完整采集方案需要的权限，不使用 privileged。
+    cap_add:
+      - SYS_PTRACE
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+    volumes:
+      # 配置、节点状态和历史指标保存到宿主机固定目录，允许容器写入。
+      - /data/monitor/netdata/netdataconfig:/etc/netdata
+      - /data/monitor/netdata/netdatalib:/var/lib/netdata
+      - /data/monitor/netdata/netdatacache:/var/cache/netdata
+      # host 前缀使采集器读取宿主机内核接口和文件系统。
+      - /:/host/root:ro,rslave
+      - /etc/passwd:/host/etc/passwd:ro
+      - /etc/group:/host/etc/group:ro
+      - /etc/localtime:/etc/localtime:ro
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /etc/os-release:/host/etc/os-release:ro
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /run/dbus:/run/dbus:ro

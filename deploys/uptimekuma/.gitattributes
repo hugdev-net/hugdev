@@ -1,0 +1,3 @@
+# 保证 Windows 检出后脚本仍可在 Linux 使用。
+*.sh text eol=lf
+*.yml text eol=lf

@@ -1,0 +1,24 @@
+services:
+  agent:
+    image: zabbix/zabbix-agent:alpine-7.0-latest
+    restart: unless-stopped
+    # 主动上报到宿主机回环地址；无被动监听，不挂载 Docker socket。
+    network_mode: host
+    pid: host
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # 使用明确的配置文件，跳过镜像根据环境变量生成配置的入口脚本。
+    entrypoint: [/usr/sbin/zabbix_agentd]
+    command: [--foreground, -c, /etc/zabbix/zabbix_agentd.conf]
+    volumes:
+      - /data/monitor/zabbix/agent/config/zabbix_agentd.conf:/etc/zabbix/zabbix_agentd.conf:ro
+      - /data/monitor/zabbix/agent/data:/var/lib/zabbix
+      - /data/monitor/zabbix/agent/log:/var/log/zabbix
+      # 供显式指定 /hostfs 路径的监控项使用，不自动替换标准模板路径。
+      - /:/hostfs:ro,rslave
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: '3'
