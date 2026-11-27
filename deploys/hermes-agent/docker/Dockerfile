@@ -76,7 +76,9 @@ RUN set -eux; \
     export https_proxy="${PROXY_URL}"; \
     git config --global http.proxy "${PROXY_URL}"; \
     git config --global https.proxy "${PROXY_URL}"; \
-    curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --no-skills --skip-browser --skip-setup --non-interactive
+    mkdir -p "${HERMES_HOME}"; \
+    touch "${HERMES_HOME}/.no-bundled-skills"; \
+    curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --skip-browser --skip-setup --skip-computer-use --non-interactive
 
 COPY --chown=${USER}:${GROUP} patches/wecom-websocket-silent-close.patch /tmp/wecom-websocket-silent-close.patch
 
