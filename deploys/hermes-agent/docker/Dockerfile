@@ -88,21 +88,22 @@ RUN set -eux; \
     touch "${HERMES_HOME}/.no-bundled-skills"; \
     curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --skip-browser --skip-setup --skip-computer-use --non-interactive
 
-COPY --chown=${USER}:${GROUP} patches/wecom-websocket-silent-close.patch /tmp/wecom-websocket-silent-close.patch
-
-RUN git -C /home/agent/.hermes/hermes-agent apply --check /tmp/wecom-websocket-silent-close.patch \
-    && git -C /home/agent/.hermes/hermes-agent apply /tmp/wecom-websocket-silent-close.patch \
-    && grep -Fq 'raise RuntimeError("WeCom websocket closed (no message)")' \
-        /home/agent/.hermes/hermes-agent/plugins/platforms/wecom/adapter.py \
-    && rm /tmp/wecom-websocket-silent-close.patch
-
 USER root
 
 RUN set -eux; \
-    chown -R root:root /home/${USER}/.local/bin /home/${USER}/.hermes/node /home/${USER}/.hermes/bin; \
-    chmod -R a-w /home/${USER}/.local/bin /home/${USER}/.hermes/node /home/${USER}/.hermes/bin;
+    chown -R root:root /home/${USER}/.local/bin /home/${USER}/.local/share ${HERMES_HOME}/hermes-agent; \
+    chmod -R a-w /home/${USER}/.local/bin /home/${USER}/.local/share ${HERMES_HOME}/hermes-agent;
 
 USER ${USER}
+
+# Wecom Bug fix:
+#COPY --chown=${USER}:${GROUP} patches/wecom-websocket-silent-close.patch /tmp/wecom-websocket-silent-close.patch
+#
+#RUN git -C ${HERMES_HOME}/hermes-agent apply --check /tmp/wecom-websocket-silent-close.patch \
+#    && git -C ${HERMES_HOME}/hermes-agent apply /tmp/wecom-websocket-silent-close.patch \
+#    && grep -Fq 'raise RuntimeError("WeCom websocket closed (no message)")' \
+#        ${HERMES_HOME}/hermes-agent/plugins/platforms/wecom/adapter.py \
+#    && rm /tmp/wecom-websocket-silent-close.patch \
 
 WORKDIR /workspace
 

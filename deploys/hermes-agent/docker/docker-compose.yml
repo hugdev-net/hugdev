@@ -44,7 +44,7 @@ services:
       #   config.yaml, .env, state.db*, logs/, sessions/, skills/, auth/, cache/.
       # Mount the directory instead of individual SQLite files so WAL/SHM files
       # and first-run initialization work normally.
-      - ./data/hermes:/home/agent/.hermes
+      # - ./data/hermes:/home/agent/.hermes
 
       # Optional working directory visible inside Hermes.
       - ./workspace:/workspace
