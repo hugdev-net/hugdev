@@ -1,0 +1,4 @@
+﻿interface:
+  display_name: "ChatGPT 共享对话导出"
+  short_description: "通过浏览器提取共享对话原文，保留顺序、过程消息、代码与表格并保存 Markdown"
+  default_prompt: "使用 $export-chatgpt-share 将这个 ChatGPT 共享链接的对话原文导出为 Markdown，保存到我指定的目录。"

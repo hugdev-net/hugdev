@@ -1,0 +1,3 @@
+interface:
+  display_name: "Wikipedia Zh-CN Cleaner"
+  short_description: "Extract zh.wikipedia pages into clean zh-cn Markdown"

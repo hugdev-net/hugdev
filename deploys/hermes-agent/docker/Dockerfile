@@ -54,6 +54,7 @@ RUN set -eux; \
       tini \
       ripgrep \
       ffmpeg \
+      libatomic1 \
       libffi-dev \
       libssl-dev; \
     apt-get clean; \
@@ -70,12 +71,19 @@ RUN set -eux; \
 # link are created under the user's home directory.
 USER ${USER}
 
+# Install Hermes Agent with the specified proxy URL.
+#RUN set -eux; \
+#    cd /home/${USER}; \
+#    export http_proxy="${PROXY_URL}"; \
+#    export https_proxy="${PROXY_URL}"; \
+#    git config --global http.proxy "${PROXY_URL}"; \
+#    git config --global https.proxy "${PROXY_URL}"; \
+#    mkdir -p "${HERMES_HOME}"; \
+#    touch "${HERMES_HOME}/.no-bundled-skills"; \
+#    curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --skip-browser --skip-setup --skip-computer-use --non-interactive
+
 RUN set -eux; \
     cd /home/${USER}; \
-    export http_proxy="${PROXY_URL}"; \
-    export https_proxy="${PROXY_URL}"; \
-    git config --global http.proxy "${PROXY_URL}"; \
-    git config --global https.proxy "${PROXY_URL}"; \
     mkdir -p "${HERMES_HOME}"; \
     touch "${HERMES_HOME}/.no-bundled-skills"; \
     curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --skip-browser --skip-setup --skip-computer-use --non-interactive
