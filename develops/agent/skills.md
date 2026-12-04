@@ -12,3 +12,10 @@
   - https://github.com/DeusData/codebase-memory-mcp
 - 龙虾自我提升
   - https://github.com/pskoett/pskoett-ai-skills
+- 其他
+  - grill-me
+  - stitch
+  - playwright-cli
+  - andrej-karpathy-skills
+  - GitNexus（gitnexus）
+
