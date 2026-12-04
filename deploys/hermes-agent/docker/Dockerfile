@@ -17,7 +17,7 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG DEBIAN_FRONTEND=noninteractive
 ARG USER=agent
 ARG GROUP=${USER}
-ARG USER_ID=1263
+ARG USER_ID=1000
 ARG GROUP_ID=${USER_ID}
 ARG HERMES_INSTALL_URL=https://hermes-agent.nousresearch.com/install.sh
 ARG PROXY_URL=socks5://host.docker.internal:7898/
@@ -88,11 +88,11 @@ RUN set -eux; \
     touch "${HERMES_HOME}/.no-bundled-skills"; \
     curl -fsSL "${HERMES_INSTALL_URL}" | bash -s -- --skip-browser --skip-setup --skip-computer-use --non-interactive
 
-USER root
-
-RUN set -eux; \
-    chown -R root:root /home/${USER}/.local/bin /home/${USER}/.local/share ${HERMES_HOME}/hermes-agent; \
-    chmod -R a-w /home/${USER}/.local/bin /home/${USER}/.local/share ${HERMES_HOME}/hermes-agent;
+#USER root
+#
+#RUN set -eux; \
+#    chown -R root:root ${HERMES_HOME}/hermes-agent; \
+#    chmod -R a-w ${HERMES_HOME}/hermes-agent;
 
 USER ${USER}
 
