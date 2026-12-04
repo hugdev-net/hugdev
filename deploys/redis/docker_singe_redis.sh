@@ -79,7 +79,7 @@ cat > "$TEMP_CONFIG" <<EOF_CONFIG
 bind 0.0.0.0
 protected-mode yes
 # 只开放缓存命令及常见客户端握手。Redis key 的前缀可用冒号分隔。
-user default reset on >$REDIS_PASSWORD ~* -@all +auth +hello +ping +quit +select +client|setname +client|setinfo +get +set +setex +psetex +setnx +mget +mset +msetnx +del +unlink +exists +expire +pexpire +expireat +pexpireat +ttl +pttl +persist +type +hget +hset +hsetnx +hmget +hmset +hgetall +hdel +hexists +hlen +hkeys +hvals +zadd +zrem +zscore +zmscore +zcard +zcount +zrange +zrevrange +zrangebyscore +zrevrangebyscore +zrank +zrevrank +zincrby
+user default reset on >$REDIS_PASSWORD ~* -@all +auth +hello +ping +quit +select +client|setname +client|setinfo +get +set +setex +psetex +setnx +mget +mset +msetnx +del +unlink +exists +expire +pexpire +expireat +pexpireat +ttl +pttl +persist +type +hget +hset +hsetnx +hmget +hmset +hgetall +hdel +hexists +hlen +hkeys +hvals +zadd +zrem +zscore +zmscore +zcard +zcount +zrange +zrevrange +zrangebyscore +zrevrangebyscore +zrank +zrevrank +zincrby +getex +msetex +hsetex +hgetex +httl +info
 
 dir /data
 appendonly yes
